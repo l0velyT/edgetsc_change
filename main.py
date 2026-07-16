@@ -1,18 +1,20 @@
 # @author: Hokyee Jau
 # @date: 2025/11/16
 
+import os
 import os.path as osp
 import sys
 import json
 import random
 import argparse
+from copy import copy
 from datetime import datetime
 from functools import partial
 
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 import warnings
 from sklearn.metrics import (accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score,
@@ -21,7 +23,11 @@ from sklearn.metrics import (accuracy_score, balanced_accuracy_score, confusion_
 warnings.filterwarnings(action='ignore')
 
 from conf import UCR_UEA_MULTIVARIATE_NVARS, UCR_UEA_MULTIVARIATE_LABELS, UCR_UEA_MULTIVARIATE_SEQ_LENGTH
-from dataloaders import UCRUEAMultivariateDataset, ucr_uea_multivariate_npy_loader
+from dataloaders import (
+    UCRUEAMultivariateDataset,
+    load_paderborn_fold,
+    ucr_uea_multivariate_npy_loader,
+)
 from utils import ensure_dir, get_logger
 from model import EdgeMTSC
 
@@ -31,6 +37,40 @@ def load_multivariate_dataloaders(args):
     in_channel_size = UCR_UEA_MULTIVARIATE_NVARS[ds]
     num_classes = UCR_UEA_MULTIVARIATE_LABELS[ds]
     seq_length = UCR_UEA_MULTIVARIATE_SEQ_LENGTH[ds]
+
+    if ds == "Paderborn":
+        datasets, metadata = load_paderborn_fold(args.paderborn_cv_dir, args.fold)
+        split_datasets = {}
+        for split_name, dataset in datasets.items():
+            size = len(dataset)
+            if size % args.batch_size == 1:
+                dataset = Subset(dataset, range(size - 1))
+            split_datasets[split_name] = dataset
+
+        train_dataloader = DataLoader(
+            split_datasets["train"], batch_size=args.batch_size, shuffle=True,
+            num_workers=args.num_workers, pin_memory=True,
+        )
+        valid_dataloader = DataLoader(
+            split_datasets["val"], batch_size=args.batch_size, shuffle=False,
+            num_workers=args.num_workers, pin_memory=True,
+        )
+        test_dataloader = DataLoader(
+            split_datasets["test"], batch_size=args.batch_size, shuffle=False,
+            num_workers=args.num_workers, pin_memory=True,
+        )
+        dataset_config = dict(
+            num_classes=metadata["num_classes"],
+            input_size=metadata["input_size"],
+            train_size=len(split_datasets["train"]),
+            valid_size=len(split_datasets["val"]),
+            test_size=len(split_datasets["test"]),
+            seq_length=metadata["seq_length"],
+            split_bearings=metadata["split_bearings"],
+            fold=args.fold,
+        )
+        return train_dataloader, valid_dataloader, test_dataloader, dataset_config
+
     valid_ratio = 0
     if args.if_valid:
         valid_ratio = 0.25 if ds == "Paderborn" else 0.2
@@ -100,10 +140,12 @@ def load_multivariate_dataloaders(args):
     return train_dataloader, valid_dataloader, test_dataloader, dataset_config
 
 
-def get_logger_checkpoint_dir_timestamp(args):
+def get_logger_checkpoint_dir_timestamp(args, experiment_dir=None):
     timestamp = datetime.now().timestamp()
-    experiment_name = f'{args.ablation}-{timestamp}'
-    experiment_dir = osp.join(args.checkpoint_dir, experiment_name)
+    fold_suffix = f'-fold-{args.fold}' if args.dataset == 'Paderborn' else ''
+    experiment_name = f'{args.ablation}{fold_suffix}-{timestamp}'
+    if experiment_dir is None:
+        experiment_dir = osp.join(args.checkpoint_dir, experiment_name)
     ensure_dir(experiment_dir)
 
     log_file = osp.join(experiment_dir, f'{timestamp}.log')
@@ -234,7 +276,12 @@ def valid_epoch(valid_dataloader, device, model, loss_func, metrics_func, num_it
     }
     log_information(logger, _metrics, round=round_name, idx=num_iter)
     logger.info(json.dumps(diagnostics))
-    return model, _metrics
+    return model, _metrics, diagnostics
+
+
+def build_loss_function():
+    """Use the unweighted cross-entropy baseline for every dataset."""
+    return nn.CrossEntropyLoss()
 
 
 def apply_training_defaults(args):
@@ -249,6 +296,179 @@ def apply_training_defaults(args):
     return args
 
 
+def normalize_fold_argument(dataset, if_valid, fold):
+    if dataset == 'Paderborn':
+        if not if_valid:
+            raise ValueError('Paderborn cross-validation requires --if-valid 1')
+        if fold is None:
+            raise ValueError('Paderborn cross-validation requires --fold 0..4 or --fold all')
+        if fold == 'all':
+            return fold
+        try:
+            fold_number = int(fold)
+        except (TypeError, ValueError) as error:
+            raise ValueError('Paderborn fold must be 0..4 or all') from error
+        if fold_number not in range(5):
+            raise ValueError('Paderborn fold must be 0..4 or all')
+        return fold_number
+    if fold is not None:
+        raise ValueError('--fold is only valid with --dataset Paderborn')
+    return None
+
+
+def build_metrics_functions():
+    return {
+        'acc': accuracy_score,
+        'bacc': balanced_accuracy_score,
+        'f1_macro': partial(f1_score, zero_division=1.0, average='macro'),
+        'f1_micro': partial(f1_score, zero_division=1.0, average='micro'),
+        'prec_macro': partial(precision_score, zero_division=0, average='macro'),
+        'prec_micro': partial(precision_score, zero_division=0, average='micro'),
+        'rec_macro': partial(recall_score, zero_division=0, average='macro'),
+        'rec_micro': partial(recall_score, zero_division=0, average='micro'),
+    }
+
+
+def write_json_atomic(path, value):
+    path = osp.abspath(path)
+    ensure_dir(osp.dirname(path))
+    temporary_path = f'{path}.tmp'
+    with open(temporary_path, 'w', encoding='utf-8') as output_file:
+        json.dump(value, output_file, indent=2)
+    os.replace(temporary_path, path)
+
+
+def close_dataloader_dataset(dataloader):
+    dataset = dataloader.dataset
+    while isinstance(dataset, Subset):
+        dataset = dataset.dataset
+    close = getattr(dataset, 'close', None)
+    if close is not None:
+        close()
+
+
+def summarize_cv_results(fold_results):
+    if len(fold_results) != 5:
+        raise ValueError('Five fold results are required for a CV summary')
+    folds = sorted(result['fold'] for result in fold_results)
+    if folds != list(range(5)):
+        raise ValueError('CV summary requires exactly folds 0..4')
+
+    metric_names = sorted(fold_results[0]['test_metrics'])
+    metric_summary = {}
+    for metric_name in metric_names:
+        values = np.asarray([
+            result['test_metrics'][metric_name] for result in fold_results
+        ], dtype=np.float64)
+        metric_summary[metric_name] = {
+            'mean': float(values.mean()),
+            'std': float(values.std(ddof=0)),
+        }
+
+    recalls = np.asarray([
+        result['per_class_recall'] for result in fold_results
+    ], dtype=np.float64)
+    confusion_matrices = np.asarray([
+        result['confusion_matrix'] for result in fold_results
+    ], dtype=np.int64)
+    return {
+        'fold_count': 5,
+        'test_metrics': metric_summary,
+        'per_class_recall': {
+            'mean': recalls.mean(axis=0).tolist(),
+            'std': recalls.std(axis=0, ddof=0).tolist(),
+        },
+        'confusion_matrix_sum': confusion_matrices.sum(axis=0).tolist(),
+    }
+
+
+def run_training(args, experiment_dir=None):
+    logger, exp_dir, timestamp = get_logger_checkpoint_dir_timestamp(args, experiment_dir)
+    device = torch.device(args.device if torch.cuda.is_available() else 'cpu')
+    logger.info(timestamp)
+    set_seed(args.seed)
+
+    train_dataloader, valid_dataloader, test_dataloader, dataset_config = load_multivariate_dataloaders(args)
+    if args.dataset == 'Paderborn':
+        logger.info(json.dumps({
+            'fold': args.fold,
+            'split_bearings': dataset_config['split_bearings'],
+        }))
+    model = get_model(args, dataset_config, logger)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
+    loss_func = build_loss_function()
+    metrics_func = build_metrics_functions()
+
+    logger.info(
+        f"Start training Task#{args.dataset}: epochs={args.epochs}, batch_size={args.batch_size}, "
+        f"learning_rate={args.learning_rate}, val_interval={args.val_interval}, seed={args.seed}, "
+        f"fold={args.fold}"
+    )
+    model.to(device)
+    max_acc = -np.inf
+    best_epoch = None
+    best_validation_metrics = None
+    best_validation_diagnostics = None
+    checkpoint_name = (
+        f"{args.dataset}-fold-{args.fold}-best.pth"
+        if args.dataset == 'Paderborn'
+        else f"{args.dataset}-best.pth"
+    )
+    best_checkpoint = osp.join(exp_dir, checkpoint_name)
+    for e in range(args.epochs):
+        epoch = e + 1
+        model.train()
+        model = train_epoch(
+            train_dataloader=train_dataloader, device=device, model=model, optimizer=optimizer,
+            num_iter=epoch, logger=logger, loss_func=loss_func, metrics_func=metrics_func,
+        )
+
+        should_validate = epoch == 1 or epoch % args.val_interval == 0 or epoch == args.epochs
+        if should_validate:
+            model.eval()
+            model, metrics, diagnostics = valid_epoch(
+                valid_dataloader=valid_dataloader, device=device, model=model, optimizer=optimizer,
+                num_iter=epoch, logger=logger, loss_func=loss_func, metrics_func=metrics_func,
+            )
+            if max_acc < metrics['acc']:
+                max_acc = metrics['acc']
+                best_epoch = epoch
+                best_validation_metrics = {
+                    key: float(value) for key, value in metrics.items()
+                }
+                best_validation_diagnostics = diagnostics
+                torch.save(model.state_dict(), best_checkpoint)
+
+    model.load_state_dict(torch.load(best_checkpoint, map_location=device, weights_only=True))
+    model.eval().merge(device)
+    logger.info(
+        f"Test best checkpoint after SRP: validation_acc={max_acc:.4f}, best_epoch={best_epoch}"
+    )
+    model, test_metrics, test_diagnostics = valid_epoch(
+        valid_dataloader=test_dataloader, device=device, model=model,
+        optimizer=optimizer, num_iter=args.epochs, logger=logger, loss_func=loss_func,
+        metrics_func=metrics_func, round_name='test',
+    )
+    fold_result = {
+        'fold': args.fold,
+        'best_epoch': best_epoch,
+        'best_validation_accuracy': float(max_acc),
+        'best_validation_metrics': best_validation_metrics,
+        'best_validation_per_class_recall': best_validation_diagnostics['per_class_recall'],
+        'best_validation_confusion_matrix': best_validation_diagnostics['confusion_matrix'],
+        'test_metrics': {key: float(value) for key, value in test_metrics.items()},
+        'per_class_recall': test_diagnostics['per_class_recall'],
+        'confusion_matrix': test_diagnostics['confusion_matrix'],
+        'split_bearings': dataset_config.get('split_bearings'),
+        'checkpoint': osp.abspath(best_checkpoint),
+    }
+    write_json_atomic(osp.join(exp_dir, 'fold_result.json'), fold_result)
+    close_dataloader_dataset(train_dataloader)
+    close_dataloader_dataset(valid_dataloader)
+    close_dataloader_dataset(test_dataloader)
+    return fold_result
+
+
 def main():
     arg_parser = argparse.ArgumentParser()
     arg_parser.add_argument('--ablation', default='EdgeMTSC#K=5', type=str)
@@ -257,6 +477,8 @@ def main():
     # dataset
     arg_parser.add_argument('--dataset', default="ArticularyWordRecognition", type=str)
     arg_parser.add_argument('--if-valid', default=0, type=int)
+    arg_parser.add_argument('--fold', default=None, type=str)
+    arg_parser.add_argument('--paderborn-cv-dir', default='data/Paderborn/real_cv', type=str)
 
     # dataloader
     arg_parser.add_argument('--num-workers', default=1, type=int)
@@ -276,59 +498,39 @@ def main():
     args = apply_training_defaults(args)
     if args.epochs <= 0 or args.batch_size <= 0 or args.learning_rate <= 0 or args.val_interval <= 0:
         arg_parser.error('epochs, batch-size, learning-rate, and val-interval must be positive')
-
-    logger, exp_dir, timestamp = get_logger_checkpoint_dir_timestamp(args)
-    device = torch.device(args.device if torch.cuda.is_available() else 'cpu')
-    logger.info(timestamp)
+    try:
+        args.fold = normalize_fold_argument(args.dataset, args.if_valid, args.fold)
+    except ValueError as error:
+        arg_parser.error(str(error))
     if not sys.platform.startswith('linux'):
         args.num_workers = 0
-    set_seed(args.seed)
 
-    train_dataloader, valid_dataloader, test_dataloader, dataset_config = load_multivariate_dataloaders(args)
-    model = get_model(args, dataset_config, logger)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
-    loss_func = nn.CrossEntropyLoss()
-
-    metrics_func = {}
-    metrics_func['acc'] = accuracy_score
-    metrics_func['bacc'] = balanced_accuracy_score
-    metrics_func['f1_macro'] = partial(f1_score, zero_division=1.0, average='macro')
-    metrics_func['f1_micro'] = partial(f1_score, zero_division=1.0, average='micro')
-    metrics_func['prec_macro'] = partial(precision_score, average='macro')
-    metrics_func['prec_micro'] = partial(precision_score, average='micro')
-    metrics_func['rec_macro'] = partial(recall_score, average='macro')
-    metrics_func['rec_micro'] = partial(recall_score, average='micro')
-
-    logger.info(
-        f"Start training Task#{args.dataset}: epochs={args.epochs}, batch_size={args.batch_size}, "
-        f"learning_rate={args.learning_rate}, val_interval={args.val_interval}, seed={args.seed}"
-    )
-    model.to(device)
-    max_acc = -np.inf
-    best_checkpoint = osp.join(exp_dir, f"{args.dataset}-best.pth")
-    for e in range(args.epochs):
-        epoch = e + 1
-        model.train()
-        model = train_epoch(train_dataloader=train_dataloader, device=device, model=model, optimizer=optimizer,
-                            num_iter=epoch, logger=logger, loss_func=loss_func, metrics_func=metrics_func)
-
-        should_validate = epoch == 1 or epoch % args.val_interval == 0 or epoch == args.epochs
-        if should_validate:
-            model.eval()
-            model, metrics = valid_epoch(
-                valid_dataloader=valid_dataloader, device=device, model=model, optimizer=optimizer,
-                num_iter=epoch, logger=logger, loss_func=loss_func, metrics_func=metrics_func
-            )
-            if max_acc < metrics['acc']:
-                max_acc = metrics['acc']
-                torch.save(model.state_dict(), best_checkpoint)
-
-    model.load_state_dict(torch.load(best_checkpoint, map_location=device, weights_only=True))
-    model.eval().merge(device)
-    logger.info(f"Test best checkpoint after SRP: validation_acc={max_acc:.4f}")
-    model = valid_epoch(valid_dataloader=test_dataloader, device=device, model=model,
-                        optimizer=optimizer, num_iter=args.epochs, logger=logger, loss_func=loss_func,
-                        metrics_func=metrics_func, round_name='test')
+    if args.dataset == 'Paderborn' and args.fold == 'all':
+        timestamp = datetime.now().timestamp()
+        cv_root = osp.join(
+            args.checkpoint_dir, f'{args.ablation}-Paderborn-cv-{timestamp}'
+        )
+        ensure_dir(cv_root)
+        fold_results = []
+        for fold in range(5):
+            fold_args = copy(args)
+            fold_args.fold = fold
+            fold_results.append(run_training(
+                fold_args, experiment_dir=osp.join(cv_root, f'fold-{fold}')
+            ))
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        summary = {
+            'dataset': 'Paderborn',
+            'seed': args.seed,
+            'folds': fold_results,
+            'aggregate': summarize_cv_results(fold_results),
+        }
+        summary_path = osp.join(cv_root, 'cv_summary.json')
+        write_json_atomic(summary_path, summary)
+        print(json.dumps({'cv_summary': osp.abspath(summary_path), **summary['aggregate']}))
+    else:
+        run_training(args)
 
 
 if __name__ == '__main__':

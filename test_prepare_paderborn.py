@@ -2,85 +2,132 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from prepare_paderborn import CLASS_SPLITS, SPLIT_FOLDER_COUNTS, split_source_folders
+import numpy as np
+from scipy.io import savemat
+
+from prepare_paderborn import (
+    CLASS_BEARINGS,
+    SPLIT_NAMES,
+    build_cv_folds,
+    save_bearing_cache,
+    validate_source_folders,
+)
 
 
-class SplitSourceFoldersTest(unittest.TestCase):
-    def make_raw_tree(self, root, missing=None, empty=None):
-        for class_config in CLASS_SPLITS.values():
-            for split_name in SPLIT_FOLDER_COUNTS:
-                for folder_name in class_config[split_name]:
-                    if folder_name == missing:
-                        continue
-                    folder = root / folder_name
-                    folder.mkdir(parents=True)
-                    if folder_name != empty:
-                        (folder / f"{folder_name}_1.mat").touch()
-                        (folder / f"{folder_name}_2.mat").touch()
+class PaderbornCrossValidationTest(unittest.TestCase):
+    def make_raw_tree(self, root, missing=None, empty=None, bad_filename=None, bad_variable=None):
+        for config in CLASS_BEARINGS.values():
+            for bearing in config["bearings"]:
+                if bearing == missing:
+                    continue
+                folder = root / bearing
+                folder.mkdir(parents=True)
+                if bearing == empty:
+                    continue
+                filename_bearing = "WRONG" if bearing == bad_filename else bearing
+                path = folder / f"N15_M07_F10_{filename_bearing}_1.mat"
+                variable_name = "wrong_variable" if bearing == bad_variable else path.stem
+                savemat(path, {variable_name: np.zeros((1,), dtype=np.float32)})
 
-    @staticmethod
-    def folder_names(source_splits):
-        return {
-            class_name: {
-                split_name: [folder.name for folder in folders]
-                for split_name, folders in class_splits.items()
-            }
-            for class_name, class_splits in source_splits.items()
+    def test_exact_cyclic_fold_assignments(self):
+        folds = build_cv_folds()
+
+        expected_test = [
+            ("K001", "KA04", "KI04"),
+            ("K002", "KA15", "KI14"),
+            ("K003", "KA16", "KI16"),
+            ("K004", "KA22", "KI18"),
+            ("K005", "KA30", "KI21"),
+        ]
+        expected_val = expected_test[1:] + expected_test[:1]
+        class_names = tuple(CLASS_BEARINGS)
+        for fold_index, fold in enumerate(folds):
+            actual_test = tuple(fold["splits"]["test"][name][0] for name in class_names)
+            actual_val = tuple(fold["splits"]["val"][name][0] for name in class_names)
+            self.assertEqual(actual_test, expected_test[fold_index])
+            self.assertEqual(actual_val, expected_val[fold_index])
+
+    def test_each_bearing_is_train_three_val_once_test_once(self):
+        assignments = {
+            bearing: {split_name: 0 for split_name in SPLIT_NAMES}
+            for config in CLASS_BEARINGS.values()
+            for bearing in config["bearings"]
         }
-
-    def test_each_class_uses_four_disjoint_folders_in_two_one_one_split(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            raw_dir = Path(temp_dir)
-            self.make_raw_tree(raw_dir)
-
-            source_splits = split_source_folders(raw_dir)
-
-            self.assertEqual(set(source_splits), set(CLASS_SPLITS))
-            for class_name, class_splits in source_splits.items():
-                self.assertEqual(len(class_splits["train"]), 2)
-                self.assertEqual(len(class_splits["val"]), 1)
-                self.assertEqual(len(class_splits["test"]), 1)
-                assigned = [folder.name for folders in class_splits.values() for folder in folders]
-                self.assertEqual(len(assigned), len(set(assigned)))
-                expected = {
-                    folder_name
-                    for split_name in SPLIT_FOLDER_COUNTS
-                    for folder_name in CLASS_SPLITS[class_name][split_name]
+        for fold in build_cv_folds():
+            for class_name, config in CLASS_BEARINGS.items():
+                split_sets = {
+                    split_name: set(fold["splits"][split_name][class_name])
+                    for split_name in SPLIT_NAMES
                 }
-                self.assertEqual(set(assigned), expected)
+                self.assertEqual(len(split_sets["train"]), 3)
+                self.assertEqual(len(split_sets["val"]), 1)
+                self.assertEqual(len(split_sets["test"]), 1)
+                self.assertFalse(split_sets["train"] & split_sets["val"])
+                self.assertFalse(split_sets["train"] & split_sets["test"])
+                self.assertFalse(split_sets["val"] & split_sets["test"])
+                self.assertEqual(set.union(*split_sets.values()), set(config["bearings"]))
+                for split_name, bearings in split_sets.items():
+                    for bearing in bearings:
+                        assignments[bearing][split_name] += 1
 
-    def test_fixed_attribute_matched_assignment(self):
+        for counts in assignments.values():
+            self.assertEqual(counts, {"train": 3, "val": 1, "test": 1})
+
+    def test_only_requested_fifteen_bearings_are_validated(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             raw_dir = Path(temp_dir)
             self.make_raw_tree(raw_dir)
+            extra = raw_dir / "K006"
+            extra.mkdir()
+            savemat(extra / "N15_M07_F10_K006_1.mat", {"N15_M07_F10_K006_1": [0]})
 
-            actual = self.folder_names(split_source_folders(raw_dir))
+            sources = validate_source_folders(raw_dir)
 
-            self.assertEqual(actual['healthy'], {
-                'train': ['K001', 'K003'], 'val': ['K004'], 'test': ['K002']
-            })
-            self.assertEqual(actual['outer_ring_fault'], {
-                'train': ['KA01', 'KA03'], 'val': ['KA05'], 'test': ['KA06']
-            })
-            self.assertEqual(actual['inner_ring_fault'], {
-                'train': ['KI01', 'KI07'], 'val': ['KI05'], 'test': ['KI08']
-            })
+            expected = {
+                bearing
+                for config in CLASS_BEARINGS.values()
+                for bearing in config["bearings"]
+            }
+            self.assertEqual(set(sources), expected)
+            self.assertNotIn("K006", sources)
+            self.assertNotIn("KI17", sources)
 
-    def test_missing_source_folder_fails(self):
+    def test_missing_and_empty_source_folders_fail(self):
+        for problem, value, pattern in (
+            ("missing", "KA04", "Missing source folder.*KA04"),
+            ("empty", "KI14", "No MAT files.*KI14"),
+        ):
+            with self.subTest(problem=problem), tempfile.TemporaryDirectory() as temp_dir:
+                raw_dir = Path(temp_dir)
+                self.make_raw_tree(raw_dir, **{problem: value})
+                with self.assertRaisesRegex(FileNotFoundError, pattern):
+                    validate_source_folders(raw_dir)
+
+    def test_filename_bearing_mismatch_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             raw_dir = Path(temp_dir)
-            self.make_raw_tree(raw_dir, missing="KA01")
+            self.make_raw_tree(raw_dir, bad_filename="KA15")
 
-            with self.assertRaisesRegex(FileNotFoundError, "Missing source folder.*KA01"):
-                split_source_folders(raw_dir)
+            with self.assertRaisesRegex(ValueError, "filename does not match.*KA15"):
+                validate_source_folders(raw_dir)
 
-    def test_empty_source_folder_fails(self):
+    def test_top_level_variable_mismatch_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             raw_dir = Path(temp_dir)
-            self.make_raw_tree(raw_dir, empty="KA01")
+            self.make_raw_tree(raw_dir, bad_variable="KI18")
 
-            with self.assertRaisesRegex(FileNotFoundError, "No MAT files.*KA01"):
-                split_source_folders(raw_dir)
+            with self.assertRaisesRegex(ValueError, "top-level variable.*KI18"):
+                validate_source_folders(raw_dir)
+
+    def test_bearing_cache_is_saved_atomically(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            windows = np.ones((2, 7, 16), dtype=np.float32)
+
+            output_path = save_bearing_cache(output_dir, "K001", windows)
+
+            np.testing.assert_array_equal(np.load(output_path), windows)
+            self.assertFalse((output_dir / "K001.tmp.npy").exists())
 
 
 if __name__ == "__main__":

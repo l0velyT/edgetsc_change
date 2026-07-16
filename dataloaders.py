@@ -3,7 +3,10 @@
 
 import os.path as osp
 import random
+import json
+from bisect import bisect_right
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 from sklearn import model_selection
@@ -206,3 +209,138 @@ class UCRUEAMultivariateDataset(Dataset):
 
     def __len__(self):
         return len(self.label)
+
+
+class PaderbornBearingDataset(Dataset):
+    """A logical split backed by per-bearing read-only mmap arrays."""
+
+    def __init__(self, cache_dir, manifest, bearing_names):
+        super().__init__()
+        self.cache_dir = Path(cache_dir)
+        self.bearing_names = tuple(bearing_names)
+        self.arrays = []
+        self.labels = []
+        self.cumulative_sizes = []
+        total = 0
+
+        try:
+            for bearing in self.bearing_names:
+                if bearing not in manifest["bearings"]:
+                    raise ValueError(f"Bearing {bearing} is missing from the manifest")
+                entry = manifest["bearings"][bearing]
+                class_name = entry.get("class_name")
+                class_config = manifest["classes"].get(class_name, {})
+                if (
+                    bearing not in class_config.get("bearings", [])
+                    or int(entry["label"]) != int(class_config.get("label", -1))
+                ):
+                    raise ValueError(f"Manifest class/label mismatch for bearing {bearing}")
+                cache_path = self.cache_dir / entry["cache_file"]
+                if not cache_path.is_file():
+                    raise FileNotFoundError(f"Missing bearing cache: {cache_path}")
+                array = np.load(cache_path, mmap_mode="r", allow_pickle=False)
+                expected_shape = (
+                    entry["window_count"], len(manifest["channels"]), manifest["window_size"]
+                )
+                if array.shape != expected_shape or array.dtype != np.float32:
+                    raise ValueError(
+                        f"Invalid cache for {bearing}: expected {expected_shape} float32, "
+                        f"got {array.shape} {array.dtype}"
+                    )
+                self.arrays.append(array)
+                self.labels.append(int(entry["label"]))
+                total += len(array)
+                self.cumulative_sizes.append(total)
+        except Exception:
+            self.close()
+            raise
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
+            raise IndexError(index)
+        bearing_index = bisect_right(self.cumulative_sizes, index)
+        previous_size = 0 if bearing_index == 0 else self.cumulative_sizes[bearing_index - 1]
+        local_index = index - previous_size
+        return {
+            "X": torch.tensor(self.arrays[bearing_index][local_index], dtype=torch.float32),
+            "y": torch.tensor(self.labels[bearing_index], dtype=torch.int64),
+        }
+
+    def __len__(self):
+        return self.cumulative_sizes[-1] if self.cumulative_sizes else 0
+
+    def close(self):
+        for array in self.arrays:
+            mmap = getattr(array, "_mmap", None)
+            if mmap is not None:
+                mmap.close()
+        self.arrays.clear()
+
+    def __del__(self):
+        self.close()
+
+
+def load_paderborn_fold(cache_dir, fold):
+    """Load one manifest-defined Paderborn fold without copying cached windows."""
+    cache_dir = Path(cache_dir)
+    manifest_path = cache_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing Paderborn CV manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("format_version") != 1:
+        raise ValueError(f"Unsupported Paderborn manifest format: {manifest.get('format_version')}")
+    if fold not in range(5):
+        raise ValueError(f"Paderborn fold must be in 0..4, got {fold}")
+
+    fold_records = [record for record in manifest.get("folds", []) if record.get("fold") == fold]
+    if len(fold_records) != 1:
+        raise ValueError(f"Manifest must define fold {fold} exactly once")
+    split_config = fold_records[0]["splits"]
+    class_names = list(manifest["classes"])
+    split_bearings = {}
+    for split_name, expected_count in (("train", 3), ("val", 1), ("test", 1)):
+        class_splits = split_config.get(split_name, {})
+        bearing_names = []
+        for class_name in class_names:
+            class_bearings = class_splits.get(class_name, [])
+            if len(class_bearings) != expected_count or len(set(class_bearings)) != expected_count:
+                raise ValueError(
+                    f"Fold {fold} {split_name}/{class_name} must contain "
+                    f"{expected_count} unique bearings"
+                )
+            bearing_names.extend(class_bearings)
+        split_bearings[split_name] = bearing_names
+
+    split_sets = {name: set(values) for name, values in split_bearings.items()}
+    if any(
+        split_sets[left] & split_sets[right]
+        for left, right in (("train", "val"), ("train", "test"), ("val", "test"))
+    ):
+        raise ValueError(f"Fold {fold} contains bearing leakage across splits")
+
+    for class_name in class_names:
+        expected_bearings = set(manifest["classes"][class_name]["bearings"])
+        assigned_bearings = {
+            bearing
+            for split_name in ("train", "val", "test")
+            for bearing in split_config[split_name][class_name]
+        }
+        if assigned_bearings != expected_bearings:
+            raise ValueError(
+                f"Fold {fold}/{class_name} does not assign exactly the configured bearings"
+            )
+
+    datasets = {
+        split_name: PaderbornBearingDataset(cache_dir, manifest, bearing_names)
+        for split_name, bearing_names in split_bearings.items()
+    }
+    metadata = {
+        "fold": fold,
+        "split_bearings": split_bearings,
+        "input_size": len(manifest["channels"]),
+        "seq_length": manifest["window_size"],
+        "num_classes": [len(manifest["classes"])],
+    }
+    return datasets, metadata
