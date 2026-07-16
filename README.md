@@ -37,6 +37,30 @@ optional arguments:
 python main.py --dataset ArticularyWordRecognition
 ```
 
+## Run Paderborn bearing classification
+
+```shell
+python prepare_paderborn.py
+python main.py --dataset Paderborn --if-valid 1 --ablation "EdgeMTSC#K=5"
+```
+
+The training defaults are tuned for the folder-held-out Paderborn task:
+20 epochs, batch size 32, learning rate 0.001, and validation every 5 epochs.
+They can be overridden with `--epochs`, `--batch-size`, `--learning-rate`, and
+`--val-interval`. Validation logs include a confusion matrix and per-class
+recall, and final testing uses the checkpoint with the best validation
+accuracy.
+
+The preprocessing uses all seven `Y` signals as input channels. Each class has
+four bearing folders per class. The fixed split uses K001/K003, KA01/KA03, and
+KI01/KI07 for training; K004, KA05, and KI05 for validation; and K002, KA06,
+and KI08 for testing. The fault-bearing choices match artificial damage method
+and severity across outer- and inner-ring classes. No folder or MAT recording
+is shared between splits. This produces folder-level 50/25/25 splits and saves
+`Paderborn_0.25.npy` plus an auditable
+`Paderborn_0.25.split.json` manifest. Signals with different sampling rates
+are resampled to the `vibration_1` time axis before windowing.
+
 # Requirements
 ```text
 nvidia-cublas-cu12          12.1.3.1
@@ -82,3 +106,9 @@ torch_spline_conv           1.2.2+pt23cu121
   year={2026}
 }
 ```
+
+python export_executorch.py ^
+  --dataset ArticularyWordRecognition ^
+  --ablation EdgeMTSC#K=5 ^
+  --checkpoint D:\learn_code\EdgeMTSC\checkpoints\EdgeMTSC#K=5-1782810220.021243\ArticularyWordRecognition-best.pth ^
+  --output edgemtsc_articulary_k5.pte

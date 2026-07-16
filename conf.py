@@ -25,6 +25,7 @@ UCR_UEA_MULTIVARIATE_SEQ_LENGTH = {'ArticularyWordRecognition': 144, 'AtrialFibr
                                    'PenDigits': 8, 'PhonemeSpectra': 217, 'RacketSports': 30, 'SelfRegulationSCP1': 896,
                                    'SelfRegulationSCP2': 1152, 'SpokenArabicDigits': 93, 'StandWalkJump': 2500,
                                    'UWaveGestureLibrary': 315}
+UCR_UEA_MULTIVARIATE_SEQ_LENGTH['Paderborn'] = 4096
 UCR_UEA_MULTIVARIATE_NVARS = {'ArticularyWordRecognition': 9, 'AtrialFibrillation': 2, 'BasicMotions': 6,
                               'CharacterTrajectories': 3, 'Cricket': 6, 'DuckDuckGeese': 1345, 'EigenWorms': 6,
                               'Epilepsy': 3, 'ERing': 4, 'EthanolConcentration': 3, 'FaceDetection': 144,
@@ -33,6 +34,7 @@ UCR_UEA_MULTIVARIATE_NVARS = {'ArticularyWordRecognition': 9, 'AtrialFibrillatio
                               'NATOPS': 24, 'PEMS-SF': 963, 'PenDigits': 2, 'PhonemeSpectra': 11, 'RacketSports': 6,
                               'SelfRegulationSCP1': 6, 'SelfRegulationSCP2': 7, 'SpokenArabicDigits': 13,
                               'StandWalkJump': 4, 'UWaveGestureLibrary': 3}
+UCR_UEA_MULTIVARIATE_NVARS['Paderborn'] = 7
 UCR_UEA_MULTIVARIATE_SAMPLE_SIZE = {'ArticularyWordRecognition': {'train': 220, 'valid': 55, 'test': 300},
                                     'AtrialFibrillation': {'train': 12, 'valid': 3, 'test': 15},
                                     'BasicMotions': {'train': 32, 'valid': 8, 'test': 40},
@@ -72,3 +74,4 @@ UCR_UEA_MULTIVARIATE_LABELS = {'ArticularyWordRecognition': [25], 'AtrialFibrill
                                'PhonemeSpectra': [39], 'RacketSports': [4], 'SelfRegulationSCP1': [2],
                                'SelfRegulationSCP2': [2], 'SpokenArabicDigits': [10], 'StandWalkJump': [3],
                                'UWaveGestureLibrary': [8]}
+UCR_UEA_MULTIVARIATE_LABELS['Paderborn'] = [3]

@@ -8,7 +8,6 @@ from functools import partial
 import numpy as np
 from sklearn import model_selection
 from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sktime.datasets import load_from_tsfile_to_dataframe
 import torch
 from torch.utils.data import Dataset
 
@@ -46,6 +45,10 @@ def ucr_uea_multivariate_npy_loader(dataset_name: str, norm: bool = True, valid_
         data['test_label'] = data_npy.item().get('test_label')
 
     else:
+        # Paderborn and other preprocessed datasets load directly from NPY and
+        # should not require sktime.  It is only needed for raw UEA .ts files.
+        from sktime.datasets import load_from_tsfile_to_dataframe
+
         train_file = path_generator(f"{dataset_name}_TRAIN.ts")
         test_file = path_generator(f"{dataset_name}_TEST.ts")
         print(train_file)

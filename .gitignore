@@ -1,0 +1,21 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 编辑器配置
+.vscode/
+
+# 训练输出
+checkpoints/
+*.log
+
+# 数据集
+data/
+
+# 部署生成物
+deploy_*/
+*.pte
+
+# 临时压缩包
+*.tar.gz
+*.zip

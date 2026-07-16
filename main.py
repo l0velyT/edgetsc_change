@@ -15,7 +15,8 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 import warnings
-from sklearn.metrics import (accuracy_score, balanced_accuracy_score, f1_score, precision_score, recall_score)
+from sklearn.metrics import (accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score,
+                             precision_score, recall_score)
 
 warnings.filterwarnings(action='ignore')
 
@@ -30,10 +31,13 @@ def load_multivariate_dataloaders(args):
     in_channel_size = UCR_UEA_MULTIVARIATE_NVARS[ds]
     num_classes = UCR_UEA_MULTIVARIATE_LABELS[ds]
     seq_length = UCR_UEA_MULTIVARIATE_SEQ_LENGTH[ds]
+    valid_ratio = 0
+    if args.if_valid:
+        valid_ratio = 0.25 if ds == "Paderborn" else 0.2
 
     data = ucr_uea_multivariate_npy_loader(
         args.dataset,
-        valid_ratio=0.2 if args.if_valid else 0
+        valid_ratio=valid_ratio
     )
 
     train_size = data['train_data'].shape[0] if data['train_data'].shape[0] % args.batch_size != 1 else \
@@ -64,7 +68,7 @@ def load_multivariate_dataloaders(args):
                 data=data['val_data'][:valid_size, :], label=data['val_label'][:valid_size]
             ),
             batch_size=args.batch_size,
-            shuffle=True,
+            shuffle=False,
             num_workers=args.num_workers,
             pin_memory=True,
         )
@@ -76,7 +80,7 @@ def load_multivariate_dataloaders(args):
             data=data['test_data'][:test_size, :], label=data['test_label'][:test_size]
         ),
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=False,
         num_workers=args.num_workers,
         pin_memory=True,
     )
@@ -187,46 +191,68 @@ def calc_loss(loss_func, metrics_func, output, target):
 
 def train_epoch(train_dataloader, device, model, optimizer, num_iter, logger, loss_func, metrics_func, **kwargs):
     for idx, batch in enumerate(train_dataloader):
-        X = batch['X'].to(device)
-        y = batch['y']
+        X = batch['X'].to(device, non_blocking=True)
+        y = batch['y'].to(device, dtype=torch.long, non_blocking=True)
         output = model(X)
 
-        optimizer.zero_grad()
-
-        _loss, _metrics = calc_loss(loss_func, metrics_func,
-                                    output=output.cpu(), target=y.type(torch.LongTensor))
-
-        _loss.backward()
+        optimizer.zero_grad(set_to_none=True)
+        loss = loss_func(output, y)
+        loss.backward()
         optimizer.step()
     return model
 
 
-def valid_epoch(valid_dataloader, device, model, loss_func, metrics_func, num_iter, logger, **kwargs):
+def valid_epoch(valid_dataloader, device, model, loss_func, metrics_func, num_iter, logger,
+                round_name='valid-iter', **kwargs):
     predictions = []
     ground_truths = []
     with torch.no_grad():
         for idx, batch in enumerate(valid_dataloader):
-            X = batch['X'].to(device)
+            X = batch['X'].to(device, non_blocking=True)
             y = batch['y']
             output = model(X)
 
-            predictions.append(output)
-            ground_truths.append(y)
+            predictions.append(output.cpu())
+            ground_truths.append(y.cpu())
 
     predictions = torch.concat(predictions, dim=0)
     ground_truths = torch.concat(ground_truths, dim=0)
 
     _loss, _metrics = calc_loss(loss_func, metrics_func,
-                                output=predictions.cpu(), target=ground_truths.type(torch.LongTensor))
+                                output=predictions, target=ground_truths.type(torch.LongTensor))
 
-    log_information(logger, _metrics, round='valid-iter', idx=num_iter)
+    true_array = ground_truths.numpy()
+    pred_array = predictions.argmax(dim=1).numpy()
+    labels = list(range(predictions.shape[1]))
+    diagnostics = {
+        'round': f'{round_name}-diagnostics',
+        'idx': num_iter,
+        'per_class_recall': np.round(
+            recall_score(true_array, pred_array, labels=labels, average=None, zero_division=0), 4
+        ).tolist(),
+        'confusion_matrix': confusion_matrix(true_array, pred_array, labels=labels).tolist(),
+    }
+    log_information(logger, _metrics, round=round_name, idx=num_iter)
+    logger.info(json.dumps(diagnostics))
     return model, _metrics
+
+
+def apply_training_defaults(args):
+    """Apply conservative defaults for held-out Paderborn folders only."""
+    if args.dataset == 'Paderborn':
+        defaults = {'batch_size': 32, 'epochs': 20, 'learning_rate': 1e-3, 'val_interval': 5}
+    else:
+        defaults = {'batch_size': 16, 'epochs': 200, 'learning_rate': 1e-2, 'val_interval': 1}
+    for name, value in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    return args
 
 
 def main():
     arg_parser = argparse.ArgumentParser()
     arg_parser.add_argument('--ablation', default='EdgeMTSC#K=5', type=str)
-    arg_parser.add_argument('--seed', default=1, type=int)
+    arg_parser.add_argument('--seed', default=42, type=int)
 
     # dataset
     arg_parser.add_argument('--dataset', default="ArticularyWordRecognition", type=str)
@@ -234,28 +260,33 @@ def main():
 
     # dataloader
     arg_parser.add_argument('--num-workers', default=1, type=int)
-    arg_parser.add_argument('--batch-size', default=16, type=int)
+    arg_parser.add_argument('--batch-size', default=None, type=int)
 
     # models
     arg_parser.add_argument('--dropout', default=0.2, type=float)
 
     # training hyperparams
-    arg_parser.add_argument('--epochs', default=200, type=int)
+    arg_parser.add_argument('--epochs', default=None, type=int)
+    arg_parser.add_argument('--learning-rate', default=None, type=float)
+    arg_parser.add_argument('--val-interval', default=None, type=int)
     arg_parser.add_argument('--checkpoint-dir', default='checkpoints', type=str)
     arg_parser.add_argument('--device', default='cuda:0', type=str)
 
     args = arg_parser.parse_args()
+    args = apply_training_defaults(args)
+    if args.epochs <= 0 or args.batch_size <= 0 or args.learning_rate <= 0 or args.val_interval <= 0:
+        arg_parser.error('epochs, batch-size, learning-rate, and val-interval must be positive')
 
     logger, exp_dir, timestamp = get_logger_checkpoint_dir_timestamp(args)
     device = torch.device(args.device if torch.cuda.is_available() else 'cpu')
     logger.info(timestamp)
     if not sys.platform.startswith('linux'):
         args.num_workers = 0
-    set_seed(42)
+    set_seed(args.seed)
 
     train_dataloader, valid_dataloader, test_dataloader, dataset_config = load_multivariate_dataloaders(args)
     model = get_model(args, dataset_config, logger)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
     loss_func = nn.CrossEntropyLoss()
 
     metrics_func = {}
@@ -268,30 +299,36 @@ def main():
     metrics_func['rec_macro'] = partial(recall_score, average='macro')
     metrics_func['rec_micro'] = partial(recall_score, average='micro')
 
-    num_iter = 0
-
-    logger.info(f"Start training Task#{args.dataset}")
+    logger.info(
+        f"Start training Task#{args.dataset}: epochs={args.epochs}, batch_size={args.batch_size}, "
+        f"learning_rate={args.learning_rate}, val_interval={args.val_interval}, seed={args.seed}"
+    )
     model.to(device)
-    max_acc = 0.
+    max_acc = -np.inf
+    best_checkpoint = osp.join(exp_dir, f"{args.dataset}-best.pth")
     for e in range(args.epochs):
+        epoch = e + 1
         model.train()
         model = train_epoch(train_dataloader=train_dataloader, device=device, model=model, optimizer=optimizer,
-                            num_iter=num_iter, logger=logger, loss_func=loss_func, metrics_func=metrics_func)
-        num_iter += 1
+                            num_iter=epoch, logger=logger, loss_func=loss_func, metrics_func=metrics_func)
 
-        model.eval()
-        model, metrics = valid_epoch(valid_dataloader=valid_dataloader, device=device, model=model, optimizer=optimizer,
-                            num_iter=num_iter, logger=logger, loss_func=loss_func, metrics_func=metrics_func)
-        if max_acc < metrics['acc']:
-            max_acc = metrics['acc']
-            torch.save(model.state_dict(), osp.join(exp_dir, f"{args.dataset}-best.pth"))
-        num_iter += 1
+        should_validate = epoch == 1 or epoch % args.val_interval == 0 or epoch == args.epochs
+        if should_validate:
+            model.eval()
+            model, metrics = valid_epoch(
+                valid_dataloader=valid_dataloader, device=device, model=model, optimizer=optimizer,
+                num_iter=epoch, logger=logger, loss_func=loss_func, metrics_func=metrics_func
+            )
+            if max_acc < metrics['acc']:
+                max_acc = metrics['acc']
+                torch.save(model.state_dict(), best_checkpoint)
 
+    model.load_state_dict(torch.load(best_checkpoint, map_location=device, weights_only=True))
     model.eval().merge(device)
-    logger.info("After SRP")
-    model = valid_epoch(valid_dataloader=valid_dataloader, device=device, model=model,
-                        optimizer=optimizer, num_iter=num_iter, logger=logger, loss_func=loss_func,
-                        metrics_func=metrics_func)
+    logger.info(f"Test best checkpoint after SRP: validation_acc={max_acc:.4f}")
+    model = valid_epoch(valid_dataloader=test_dataloader, device=device, model=model,
+                        optimizer=optimizer, num_iter=args.epochs, logger=logger, loss_func=loss_func,
+                        metrics_func=metrics_func, round_name='test')
 
 
 if __name__ == '__main__':
