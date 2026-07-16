@@ -19,3 +19,5 @@ deploy_*/
 # 临时压缩包
 *.tar.gz
 *.zip
+
+ test_paderborn_dataloader.py
